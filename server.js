@@ -12,6 +12,8 @@ const PORT = +process.env.PORT || 8080;
 const MIN_PLAYERS = Math.max(1, +process.env.MIN_PLAYERS || 2); // jogadores para a zona começar (use 1 para testar sozinho)
 const MAX_PLAYERS = 16;
 const RANDOM_MAP = process.env.RANDOM_MAP === '1';               // 1 = mapa novo a cada partida
+const QUEUE_SIZE = Math.max(1, +process.env.QUEUE_SIZE || 10);   // jogadores na fila para formar uma partida (use 1-2 para testar)
+const DIRECT_JOIN = process.env.DIRECT_JOIN === '1';             // 1 = entrar direto pela URL da sala (sem fila)
 
 /* ================= MAPA (mesmo gerador do cliente) ================= */
 const LOOT_TABLE = ['heal', 'shield', 'ammo', 'heal', 'boost', 'shield', 'ammo', 'grenade', 'medkit'];
@@ -113,14 +115,15 @@ let nextId = 1;
 
 /* ================= SALA / PARTIDA ================= */
 class Room {
-  constructor(name) { this.name = name; this.players = new Map(); this.map = null; this.reset(); }
+  constructor(name) { this.name = name; this.players = new Map(); this.map = null; this.expected = 0; this.reset(); }
 
   reset() {
     for (const p of this.players.values()) p.ws.player = null;
     this.players.clear();
     this.map = buildMap(RANDOM_MAP ? 1 + Math.floor(Math.random() * 2147483646) : 11);
     this.spawnOrder = shuffle(this.map.spawns.slice()); this.spawnN = 0;
-    this.started = false; this.over = false; this.peak = 0;
+    this.started = false; this.over = false; this.peak = 0; this.firstJoin = 0;
+    this.lootTaken = new Set();                  // índices de map.loot já pegos (vale para todos)
     const P = this.map.zone.phases;
     this.zone = { phase: 0, state: 'wait', t: P[0].wait, r: this.map.radius, cx: 0, cz: 0, tr: 0, tcx: 0, tcz: 0 };
     this.pickZone();
@@ -159,11 +162,13 @@ class Room {
     const p = {
       id: 'p' + nextId++, ws, room: this, name: String(name || 'Jogador').replace(/[<>&"']/g, '').slice(0, 12) || 'Jogador',
       x: sp.x, z: sp.z, y: 0, yaw: Math.atan2(-sp.x, -sp.z), hp: 100, sh: 0, alive: true, dead: false, moving: 0, kills: 0,
-      dirty: true, lastHit: 0, shotBucket: 60, nadeAt: 0
+      dirty: true, lastHit: 0, shotBucket: 60, nadeAt: 0, throwAt: 0
     };
     this.players.set(p.id, p); ws.player = p;
+    if (!this.firstJoin) this.firstJoin = Date.now();
     this.peak = Math.max(this.peak, this.players.size);
     send(ws, 'mapData', { map: this.map, spawn: { x: sp.x, z: sp.z } });
+    send(ws, 'lootSync', [...this.lootTaken]);
     send(ws, 'zoneSync', this.zoneMsg());
     this.broadcastList();
     console.log(`[${this.name}] ${p.name} (${p.id}) entrou · ${this.players.size} na sala`);
@@ -223,6 +228,24 @@ class Room {
     if (best) this.damage(best, p, dmg);
   }
 
+  pickup(p, d) { // o primeiro a pedir leva o item; todos são avisados
+    if (!p.alive || this.over) return;
+    const i = Math.floor(num(d.i, -1)), it = this.map.loot[i];
+    if (!it || this.lootTaken.has(i)) return;
+    if (Math.hypot(it.x - p.x, it.z - p.z) > 3) return; // longe demais (folga para latência)
+    this.lootTaken.add(i);
+    for (const r of this.players.values()) send(r.ws, 'lootTaken', { i, by: idFor(r, p.id) });
+  }
+
+  nade(p, d) { // arremesso: os outros clientes simulam a granada para ver o voo e a explosão
+    if (!p.alive || this.over) return;
+    const now = Date.now(); if (now - p.throwAt < 500) return; p.throwAt = now;
+    const x = num(d.x, p.x), z = num(d.z, p.z), v = n => clamp(num(n), -30, 30);
+    if (Math.hypot(x - p.x, z - p.z) > 8) return;
+    const msg = { id: p.id, x, y: clamp(num(d.y, 1.4), 0, 12), z, vx: v(d.vx), vy: v(d.vy), vz: v(d.vz), fuse: clamp(num(d.fuse, 2.5), .5, 3) };
+    for (const r of this.players.values()) if (r !== p) send(r.ws, 'nade', msg);
+  }
+
   blast(p, d) { // explosão de granada enviada por quem lançou (o dano nele mesmo o cliente já aplica)
     if (this.over) return;
     const now = Date.now(); if (now - p.nadeAt < 400) return; p.nadeAt = now;
@@ -237,7 +260,12 @@ class Room {
   }
 
   tick(dt) {
-    if (!this.started && this.players.size >= MIN_PLAYERS) this.started = true;
+    if (!this.started) {
+      const n = this.players.size;
+      if (this.expected) { // partida formada pela fila: espera todos terminarem de carregar (até 8 s)
+        if (n >= this.expected || (n >= MIN_PLAYERS && this.firstJoin && Date.now() - this.firstJoin > 8000)) this.started = true;
+      } else if (n >= MIN_PLAYERS) this.started = true;
+    }
     if (this.started && !this.over) this.zoneTick(dt);
     if (!this.over && this.peak >= 2 && this.aliveCount() <= 1) { this.over = true; console.log(`[${this.name}] partida encerrada`); }
     for (const p of this.players.values()) p.shotBucket = Math.min(60, p.shotBucket + dt * 60);
@@ -261,6 +289,30 @@ const roomOf = req => {
   return r;
 };
 
+/* ================= FILA / MATCHMAKING ================= */
+// Cliente manda 'queue' e fica no lobby. Quando há QUEUE_SIZE na fila, o servidor cria uma sala nova,
+// avisa todos com 'matchFound' e cada cliente entra (join) assim que terminar de carregar.
+const queue = [];
+let matchN = 1;
+const queueBroadcast = () => { for (const w of queue) send(w, 'queueStatus', { n: queue.length, need: QUEUE_SIZE }); };
+function enqueue(ws, name) {
+  if (ws.queued || ws.player || ws.room) return;
+  ws.queued = true; ws.qname = String(name || 'Jogador').slice(0, 12);
+  queue.push(ws);
+  while (queue.length >= QUEUE_SIZE) {
+    const group = queue.splice(0, QUEUE_SIZE);
+    const room = new Room('m' + matchN++); room.expected = group.length; rooms.set(room.name, room);
+    for (const w of group) { w.queued = false; w.room = room; send(w, 'matchFound', { room: room.name, players: group.length }); }
+    setTimeout(() => { if (room.players.size === 0 && rooms.get(room.name) === room) rooms.delete(room.name); }, 30000); // ninguém entrou
+    console.log(`[fila] partida ${room.name} formada com ${group.length} jogadores`);
+  }
+  queueBroadcast();
+}
+function dequeue(ws) {
+  const i = queue.indexOf(ws); ws.queued = false;
+  if (i >= 0) { queue.splice(i, 1); queueBroadcast(); }
+}
+
 /* ================= HTTP + WEBSOCKET ================= */
 const server = http.createServer((req, res) => {
   if (req.url === '/' || req.url === '/health') {
@@ -272,7 +324,7 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server, maxPayload: 4096 });
 wss.on('connection', (ws, req) => {
   ws.isAlive = true; ws.player = null; ws.msgs = 0;
-  ws.room = roomOf(req);
+  ws.room = DIRECT_JOIN ? roomOf(req) : null; // sem DIRECT_JOIN, a sala só é atribuída pela fila
   ws.on('pong', () => { ws.isAlive = true; });
   ws.on('message', raw => {
     if (++ws.msgs > 300) { ws.close(1008, 'flood'); return; } // limite por segundo
@@ -280,12 +332,16 @@ wss.on('connection', (ws, req) => {
     if (!m || typeof m.t !== 'string') return;
     const d = m.d && typeof m.d === 'object' ? m.d : {};
     const room = ws.room;
-    if (m.t === 'join') { room.join(ws, d.name); return; }
+    if (m.t === 'queue') { enqueue(ws, d.name); return; }
+    if (m.t === 'unqueue') { dequeue(ws); return; }
+    if (m.t === 'join') { if (room) room.join(ws, d.name); return; }
     const p = ws.player; if (!p) return;
     if (m.t === 'playerState') room.setState(p, d);
+    else if (m.t === 'pickup') room.pickup(p, d);
+    else if (m.t === 'nade') room.nade(p, d);
     else if (m.t === 'playerAction') { if (d.a === 'shoot') room.shoot(p, d); else if (d.a === 'grenade') room.blast(p, d); }
   });
-  ws.on('close', () => ws.room.leave(ws));
+  ws.on('close', () => { dequeue(ws); if (ws.room) ws.room.leave(ws); });
   ws.on('error', () => {});
 });
 
@@ -293,4 +349,4 @@ setInterval(() => { for (const ws of wss.clients) ws.msgs = 0; }, 1000);
 setInterval(() => { for (const r of rooms.values()) r.tick(.05); }, 50);
 setInterval(() => { for (const ws of wss.clients) { if (!ws.isAlive) { ws.terminate(); continue; } ws.isAlive = false; try { ws.ping(); } catch (e) {} } }, 25000);
 
-server.listen(PORT, () => console.log(`Rift Royale server na porta ${PORT} · zona começa com ${MIN_PLAYERS} jogador(es)`));
+server.listen(PORT, () => console.log(`Rift Royale server na porta ${PORT} · fila de ${QUEUE_SIZE} jogador(es)${DIRECT_JOIN ? ' · entrada direta ativa' : ''}`));
