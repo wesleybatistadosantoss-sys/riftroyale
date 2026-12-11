@@ -14,6 +14,8 @@ const MAX_PLAYERS = 16;
 const RANDOM_MAP = process.env.RANDOM_MAP === '1';               // 1 = mapa novo a cada partida
 const QUEUE_SIZE = Math.max(1, +process.env.QUEUE_SIZE || 10);   // jogadores na fila para formar uma partida (use 1-2 para testar)
 const DIRECT_JOIN = process.env.DIRECT_JOIN === '1';             // 1 = entrar direto pela URL da sala (sem fila)
+const QUEUE_WAIT = Math.max(0, +(process.env.QUEUE_WAIT ?? 30)); // segundos esperando antes de fechar a partida mesmo sem lotar (0 = esperar para sempre)
+const BOT_FILL = process.env.BOT_FILL !== '0';                   // 1 = completa as vagas com bots; 0 = começa só com quem estiver na fila
 
 /* ================= MAPA (mesmo gerador do cliente) ================= */
 const LOOT_TABLE = ['heal', 'shield', 'ammo', 'heal', 'boost', 'shield', 'ammo', 'grenade', 'medkit'];
@@ -108,17 +110,55 @@ function rayDist(map, x, z, yaw, max) {
 const num = (v, d = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; };
-const send = (ws, t, d) => { if (ws.readyState === 1) ws.send(JSON.stringify({ t, d })); };
+const send = (ws, t, d) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t, d })); };
 // o cliente sempre se chama 'me'; os outros jogadores usam o id do servidor
 const idFor = (rcv, id) => (id === rcv.id ? 'me' : id);
 let nextId = 1;
 
+/* ---- helpers dos bots (mesma lógica do cliente) ---- */
+const rnd = (a, b) => a + Math.random() * (b - a), ri = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+const wrap = a => { while (a > Math.PI) a -= 6.2832; while (a < -Math.PI) a += 6.2832; return a; };
+const inBox = (e, b, r) => e.x > b.x - b.w / 2 - r && e.x < b.x + b.w / 2 + r && e.z > b.z - b.d / 2 - r && e.z < b.z + b.d / 2 + r;
+const isWater = (map, x, z) => map.lakes.some(l => Math.hypot(x - l.x, z - l.z) < l.r * .9);
+function moveBot(map, e, dx, dz) {
+  for (const [ax, az] of [[dx, 0], [0, dz]]) {
+    e.x += ax; e.z += az;
+    for (const b of map.obstacles) if (e.y < b.h - .25 && inBox(e, b, .5)) { e.x -= ax; e.z -= az; break; }
+  }
+  const r = Math.hypot(e.x, e.z), m = map.radius - 1; if (r > m) { e.x *= m / r; e.z *= m / r; }
+}
+function findCover(map, b, t) { // ponto atrás de um obstáculo alto, do lado oposto ao inimigo
+  let best = null, bd = 1e9;
+  for (const o of map.obstacles) {
+    if (o.h < 1.8 || Math.hypot(o.x - b.x, o.z - b.z) > 16) continue;
+    let ax = o.x - t.x, az = o.z - t.z; const l = Math.hypot(ax, az) || 1; ax /= l; az /= l;
+    const r = Math.max(o.w, o.d) / 2 + 1.1, px = o.x + ax * r, pz = o.z + az * r;
+    if (Math.hypot(px, pz) > map.radius - 3) continue;
+    const dd = Math.hypot(px - t.x, pz - t.z);
+    if (rayDist(map, t.x, t.z, Math.atan2(px - t.x, pz - t.z), dd) > dd - .3) continue;
+    const c = Math.hypot(px - b.x, pz - b.z); if (c < bd) { bd = c; best = { x: px, z: pz }; }
+  }
+  return best;
+}
+function simNade(map, n) { // onde a granada de bot vai explodir (mesma física do cliente)
+  let x = n.x, y = n.y, z = n.z, vx = n.vx, vy = n.vy, vz = n.vz; const dt = 1 / 60;
+  for (let t = 0; t < n.fuse; t += dt) {
+    vy -= 22 * dt; let nx = x + vx * dt, nz = z + vz * dt, ny = y + vy * dt;
+    const wall = map.obstacles.find(b => y < b.h - .05 && inBox({ x: nx, z: nz }, b, .12));
+    if (wall) { const dx = nx - wall.x, dz = nz - wall.z, px = wall.w / 2 + .12 - Math.abs(dx), pz = wall.d / 2 + .12 - Math.abs(dz); if (px < pz) vx *= -.5; else vz *= -.5; nx = x; nz = z; }
+    if (Math.hypot(nx, nz) > map.radius - 1) { nx = x; nz = z; vx *= -.4; vz *= -.4; }
+    if (ny <= .12) { ny = .12; if (vy < -2.5) { vy *= -.42; vx *= .7; vz *= .7; } else { vy = 0; const fr = Math.exp(-5 * dt); vx *= fr; vz *= fr; } }
+    x = nx; y = ny; z = nz;
+  }
+  return { x, z };
+}
+
 /* ================= SALA / PARTIDA ================= */
 class Room {
-  constructor(name) { this.name = name; this.players = new Map(); this.map = null; this.expected = 0; this.reset(); }
+  constructor(name) { this.name = name; this.players = new Map(); this.map = null; this.expected = 0; this.botFill = 0; this.reset(); }
 
   reset() {
-    for (const p of this.players.values()) p.ws.player = null;
+    for (const p of this.players.values()) if (p.ws) p.ws.player = null;
     this.players.clear();
     this.map = buildMap(RANDOM_MAP ? 1 + Math.floor(Math.random() * 2147483646) : 11);
     this.spawnOrder = shuffle(this.map.spawns.slice()); this.spawnN = 0;
@@ -128,6 +168,7 @@ class Room {
     this.zone = { phase: 0, state: 'wait', t: P[0].wait, r: this.map.radius, cx: 0, cz: 0, tr: 0, tcx: 0, tcz: 0 };
     this.pickZone();
     this.tickN = 0;
+    if (this.botFill > 0) this.spawnBots();
   }
 
   pickZone() {
@@ -180,7 +221,7 @@ class Room {
     for (const r of this.players.values()) send(r.ws, 'playerState', this.stateOf(p));
     this.broadcastList();
     console.log(`[${this.name}] ${p.name} saiu · ${this.players.size} na sala`);
-    if (this.players.size === 0) rooms.delete(this.name);
+    if (this.humans() === 0) rooms.delete(this.name);
   }
 
   stateOf(p) { return { id: p.id, name: p.name, x: p.x, z: p.z, y: p.y, yaw: p.yaw, hp: p.hp, sh: p.sh, alive: p.alive, moving: p.moving }; }
@@ -207,6 +248,7 @@ class Room {
     let r = dmg;
     if (v.sh > 0) { const a = Math.min(v.sh, r); v.sh -= a; r -= a; }
     v.hp -= r; v.lastHit = Date.now();
+    if (v.bot) { v.mem = { x: att.x, z: att.z }; v.memT = 6; v.hurtT = 2.5; } // bot ferido procura quem atirou
     if (v.hp <= 0) { v.hp = 0; v.alive = false; v.dead = true; att.kills++; }
     for (const rcv of this.players.values())
       send(rcv.ws, 'hit', { id: idFor(rcv, v.id), by: idFor(rcv, att.id), dmg, hp: v.hp, sh: v.sh, alive: v.alive });
@@ -218,6 +260,7 @@ class Room {
     const x = num(d.x, p.x), z = num(d.z, p.z), yaw = num(d.yaw), dmg = clamp(num(d.dmg, 10), 1, 90);
     if (Math.hypot(x - p.x, z - p.z) > 8) return; // origem do tiro longe demais do jogador
     for (const r of this.players.values()) if (r !== p) send(r.ws, 'playerAction', { id: p.id, a: 'shoot', x, z, yaw });
+    for (const o of this.players.values()) if (o.bot && o.alive && o !== p && !o.tid && Math.hypot(o.x - x, o.z - z) < 32 && Math.random() < .25) { o.mem = { x, z }; o.memT = 6; } // bots ouvem o tiro
     const wall = rayDist(this.map, x, z, yaw, 80), sn = Math.sin(yaw), cs = Math.cos(yaw);
     let best = null, bd = wall;
     for (const t of this.players.values()) {
@@ -226,6 +269,109 @@ class Room {
       if (al > 0 && al < bd && pp < .75) { bd = al; best = t; }
     }
     if (best) this.damage(best, p, dmg);
+  }
+
+  humans() { let n = 0; for (const p of this.players.values()) if (!p.bot) n++; return n; }
+
+  spawnBots() { // bots entram como jogadores sem socket (ws = null)
+    const names = shuffle(['Raven', 'Ghost', 'Viper', 'Hunter', 'Blaze', 'Nova', 'Rex', 'Shadow', 'Wolf', 'Storm', 'Ace', 'Zed', 'Kira', 'Bolt', 'Lynx']);
+    for (let i = 0; i < this.botFill; i++) {
+      const sp = this.spawnOrder[this.spawnN++ % this.spawnOrder.length], id = 'b' + nextId++;
+      this.players.set(id, {
+        id, bot: true, ws: null, room: this, name: names[i % names.length], x: sp.x, z: sp.z, y: 0, yaw: rnd(0, 6.28), hp: 80, sh: 0,
+        alive: true, dead: false, moving: 0, kills: 0, dirty: true, lastHit: 0, shotBucket: 60, nadeAt: 0, throwAt: 0,
+        cd: rnd(0, 1), goal: null, gt: 0, tid: null, tt: 0, sd: Math.random() < .5 ? 1 : -1, skill: rnd(.45, 1), pref: rnd(8, 16), mag: 25, rl: 0, ng: 0,
+        burst: 0, strT: 0, covT: 0, cov: null, mem: null, memT: 0, hurtT: 0, healT: 0, mv: 0, kits: ri(0, 2), nades: Math.random() < .5 ? 1 : 0
+      });
+    }
+  }
+
+  botsTick(dt) {
+    const z = this.zone, P = this.map.zone.phases, zd = P[Math.min(z.phase, P.length - 1)].dmg;
+    const all = []; for (const p of this.players.values()) if (p.alive) all.push(p);
+    for (const b of this.players.values()) {
+      if (!b.bot || !b.alive) continue;
+      const zdist = Math.hypot(b.x - z.cx, b.z - z.cz);
+      if (zdist > z.r) { b.hp -= zd * dt; if (b.hp <= 0) { b.hp = 0; b.alive = false; b.dead = true; b.dirty = true; continue; } }
+      this.botThink(b, dt, all, zdist);
+      if (this.tickN % 2 === 0) b.dirty = true; // bots enviam posição a 10 Hz
+    }
+  }
+
+  botNade(b, ga, gs) { // avisa os humanos (para verem o voo) e explode no servidor depois do pavio
+    const msg = { id: b.id, x: b.x + Math.sin(ga) * .6, y: 1.4, z: b.z + Math.cos(ga) * .6, vx: Math.sin(ga) * gs, vy: 6, vz: Math.cos(ga) * gs, fuse: 2 };
+    for (const r of this.players.values()) if (!r.bot) send(r.ws, 'nade', msg);
+    const end = simNade(this.map, msg);
+    setTimeout(() => { if (this.over || rooms.get(this.name) !== this) return; this.blast(b, { x: end.x, z: end.z, dmg: 55, radius: 5.5 }); }, msg.fuse * 1000);
+  }
+
+  botThink(b, dt, all, zdist) {
+    const z = this.zone, map = this.map;
+    if (b.rl > 0 && b.rl - dt <= 0) b.mag = 25;
+    for (const k of ['cd', 'rl', 'ng', 'memT', 'hurtT', 'covT', 'tt', 'strT']) b[k] = Math.max(0, b[k] - dt);
+
+    if (b.tt <= 0) { // percepção: cone à frente + qualquer um muito perto
+      b.tt = .3; let best = null, bd = 28;
+      for (const o of all) {
+        if (o === b) continue;
+        const dx = o.x - b.x, dz = o.z - b.z, d = Math.hypot(dx, dz); if (d >= bd) continue;
+        const a = Math.atan2(dx, dz); if (d > 9 && Math.abs(wrap(a - b.yaw)) > 1.2) continue;
+        if (rayDist(map, b.x, b.z, a, d) >= d - .1) { bd = d; best = o; }
+      }
+      b.tid = best ? best.id : null;
+    }
+    const t = (b.tid && all.find(o => o.id === b.tid && o.alive)) || null;
+    const dxT = t ? t.x - b.x : 0, dzT = t ? t.z - b.z : 0, dT = t ? Math.hypot(dxT, dzT) : 0;
+    if (t) { b.mem = { x: t.x, z: t.z }; b.memT = 6; }
+    if (!t && b.mag < 12 && b.rl <= 0) b.rl = 2.2;
+
+    let mx = 0, mz = 0, sp = 4.6;
+    const go = (x, zz) => { const dx = x - b.x, dz = zz - b.z, dd = Math.hypot(dx, dz); if (dd > .7) { const a = wrap(Math.atan2(dx, dz) - b.yaw); b.yaw += clamp(a, -4 * dt, 4 * dt); if (Math.abs(a) < 1.3) mz = 1; } return dd; };
+    const out = zdist > z.r - 2;
+
+    if (out && !(t && dT < 7)) {                   // 1) fugir da zona
+      sp = 5.6; b.healT = 0; go(z.tcx, z.tcz);
+    } else if (t) {                                // 2) combate
+      b.healT = 0;
+      const a = Math.atan2(dxT, dzT), df = wrap(a - b.yaw);
+      const needCover = b.rl > 0 || b.hp < 50 || (b.hurtT > 0 && b.hp < 65);
+      if (needCover) {
+        if (!b.cov || b.covT <= 0) { b.cov = findCover(map, b, t); b.covT = 1.5; }
+        if (b.cov) { if (go(b.cov.x, b.cov.z) <= .7) b.yaw += clamp(df, -5 * dt, 5 * dt); }
+        else { b.yaw += clamp(df, -5 * dt, 5 * dt); mz = -1; }
+      } else {
+        b.yaw += clamp(df, -5 * dt, 5 * dt);
+        if (dT > b.pref + 3) mz = 1; else if (dT < b.pref - 4) mz = -1;
+        if (b.strT <= 0) { b.sd = -b.sd; b.strT = rnd(.6, 1.8); }
+        mx = b.sd * (dT < b.pref + 3 ? 1 : .4);
+      }
+      if (b.mag > 0 && b.rl <= 0 && b.cd <= 0 && Math.abs(df) < .22) { // rajada
+        if (b.burst <= 0) b.burst = ri(3, 5);
+        const err = .11 * (1 - b.skill * .7) + dT * .0035 * (1 - b.skill * .5), y = b.yaw + rnd(-err, err);
+        this.shoot(b, { x: b.x, z: b.z, yaw: y, dmg: 5 });
+        b.mag--; b.burst--; b.cd = b.burst > 0 ? .11 : rnd(.5, 1.1);
+        if (b.mag <= 0) { b.rl = 2.2; b.burst = 0; }
+      }
+      if (b.nades > 0 && b.ng <= 0 && dT > 9 && dT < 18 && Math.random() < dt * .4) { // granada
+        b.nades--; b.ng = 8; this.botNade(b, a + rnd(-.1, .1), dT / .75);
+      }
+    } else if (b.hp < 55 && b.kits > 0 && b.hurtT <= 0) { // 3) kit médico
+      b.healT += dt;
+      if (b.healT >= 2.2) { b.hp = Math.min(80, b.hp + 35); b.kits--; b.healT = 0; }
+    } else if (b.mem && b.memT > 0) {              // 4) investigar último local / som
+      b.healT = 0; if (go(b.mem.x, b.mem.z) < 2.5) b.memT = 0;
+    } else {                                       // 5) vagar pela zona
+      b.healT = 0; sp = 4.2; b.gt -= dt;
+      if (b.gt <= 0 || !b.goal) { b.gt = rnd(4, 8); const a = rnd(0, 6.28), r = Math.sqrt(Math.random()) * Math.max(2, z.tr * .8); b.goal = { x: z.tcx + Math.cos(a) * r, z: z.tcz + Math.sin(a) * r }; }
+      if (go(b.goal.x, b.goal.z) < 2) b.gt = 0;
+    }
+
+    if (mz > 0 && rayDist(map, b.x, b.z, b.yaw, 2) < 1.8) b.yaw += b.sd * 3 * dt; // desviar de árvores
+    if (isWater(map, b.x, b.z)) sp *= .55;
+    const sn = Math.sin(b.yaw), cs = Math.cos(b.yaw), ox = b.x, oz = b.z;
+    moveBot(map, b, (cs * mx + sn * mz) * sp * dt, (-sn * mx + cs * mz) * sp * dt);
+    if ((mx || mz) && Math.hypot(b.x - ox, b.z - oz) < sp * dt * .2) { b.gt = 0; b.sd = -b.sd; b.cov = null; }
+    b.mv = (mx || mz) ? 1 : 0; b.moving = b.mv;
   }
 
   pickup(p, d) { // o primeiro a pedir leva o item; todos são avisados
@@ -261,12 +407,12 @@ class Room {
 
   tick(dt) {
     if (!this.started) {
-      const n = this.players.size;
+      const n = this.humans();
       if (this.expected) { // partida formada pela fila: espera todos terminarem de carregar (até 8 s)
-        if (n >= this.expected || (n >= MIN_PLAYERS && this.firstJoin && Date.now() - this.firstJoin > 8000)) this.started = true;
+        if (n >= this.expected || (n >= 1 && this.firstJoin && Date.now() - this.firstJoin > 8000)) this.started = true;
       } else if (n >= MIN_PLAYERS) this.started = true;
     }
-    if (this.started && !this.over) this.zoneTick(dt);
+    if (this.started && !this.over) { this.zoneTick(dt); this.botsTick(dt); }
     if (!this.over && this.peak >= 2 && this.aliveCount() <= 1) { this.over = true; console.log(`[${this.name}] partida encerrada`); }
     for (const p of this.players.values()) p.shotBucket = Math.min(60, p.shotBucket + dt * 60);
 
@@ -294,24 +440,34 @@ const roomOf = req => {
 // avisa todos com 'matchFound' e cada cliente entra (join) assim que terminar de carregar.
 const queue = [];
 let matchN = 1;
-const queueBroadcast = () => { for (const w of queue) send(w, 'queueStatus', { n: queue.length, need: QUEUE_SIZE }); };
+const queueBroadcast = () => { for (const w of queue) send(w, 'queueStatus', { n: queue.length, need: QUEUE_SIZE, left: queueLeft() }); };
+function makeMatch(group) {
+  const room = new Room('m' + matchN++); room.expected = group.length;
+  room.botFill = BOT_FILL ? Math.max(0, QUEUE_SIZE - group.length) : 0; // sem BOT_FILL, começa só com quem está na fila
+  rooms.set(room.name, room);
+  for (const w of group) { w.queued = false; w.room = room; send(w, 'matchFound', { room: room.name, players: group.length, bots: room.botFill }); }
+  setTimeout(() => { if (room.humans() === 0 && rooms.get(room.name) === room) rooms.delete(room.name); }, 30000); // ninguém entrou
+  console.log(`[fila] partida ${room.name}: ${group.length} jogador(es) + ${room.botFill} bot(s)`);
+}
 function enqueue(ws, name) {
   if (ws.queued || ws.player || ws.room) return;
-  ws.queued = true; ws.qname = String(name || 'Jogador').slice(0, 12);
+  ws.queued = true; ws.qAt = Date.now(); ws.qname = String(name || 'Jogador').slice(0, 12);
   queue.push(ws);
-  while (queue.length >= QUEUE_SIZE) {
-    const group = queue.splice(0, QUEUE_SIZE);
-    const room = new Room('m' + matchN++); room.expected = group.length; rooms.set(room.name, room);
-    for (const w of group) { w.queued = false; w.room = room; send(w, 'matchFound', { room: room.name, players: group.length }); }
-    setTimeout(() => { if (room.players.size === 0 && rooms.get(room.name) === room) rooms.delete(room.name); }, 30000); // ninguém entrou
-    console.log(`[fila] partida ${room.name} formada com ${group.length} jogadores`);
-  }
+  while (queue.length >= QUEUE_SIZE) makeMatch(queue.splice(0, QUEUE_SIZE));
   queueBroadcast();
 }
 function dequeue(ws) {
   const i = queue.indexOf(ws); ws.queued = false;
   if (i >= 0) { queue.splice(i, 1); queueBroadcast(); }
 }
+
+// segundos até a fila fechar a partida (contado a partir de quem entrou primeiro); null = sem limite
+function queueLeft() { return (QUEUE_WAIT && queue.length) ? Math.max(0, Math.ceil(QUEUE_WAIT - (Date.now() - queue[0].qAt) / 1000)) : null; }
+setInterval(() => {
+  if (!queue.length) return;
+  if (QUEUE_WAIT && queueLeft() <= 0) makeMatch(queue.splice(0, QUEUE_SIZE)); // passou o tempo: completa com bots (ou começa com quem está)
+  queueBroadcast();
+}, 1000);
 
 /* ================= HTTP + WEBSOCKET ================= */
 const server = http.createServer((req, res) => {
@@ -349,4 +505,4 @@ setInterval(() => { for (const ws of wss.clients) ws.msgs = 0; }, 1000);
 setInterval(() => { for (const r of rooms.values()) r.tick(.05); }, 50);
 setInterval(() => { for (const ws of wss.clients) { if (!ws.isAlive) { ws.terminate(); continue; } ws.isAlive = false; try { ws.ping(); } catch (e) {} } }, 25000);
 
-server.listen(PORT, () => console.log(`Rift Royale server na porta ${PORT} · fila de ${QUEUE_SIZE} jogador(es)${DIRECT_JOIN ? ' · entrada direta ativa' : ''}`));
+server.listen(PORT, () => console.log(`Rift Royale server na porta ${PORT} · fila de ${QUEUE_SIZE} jogador(es) · espera ${QUEUE_WAIT}s · bots ${BOT_FILL ? 'sim' : 'não'}${DIRECT_JOIN ? ' · entrada direta ativa' : ''}`));
