@@ -413,7 +413,7 @@ class Room {
       } else if (n >= MIN_PLAYERS) this.started = true;
     }
     if (this.started && !this.over) { this.zoneTick(dt); this.botsTick(dt); }
-    if (!this.over && this.peak >= 2 && this.aliveCount() <= 1) { this.over = true; console.log(`[${this.name}] partida encerrada`); }
+    if (!this.over && this.peak >= 2 && this.aliveCount() <= 1) { this.over = true; console.log(`[${this.name}] partida encerrada`); for (const r of this.players.values()) send(r.ws, 'matchOver', {}); }
     for (const p of this.players.values()) p.shotBucket = Math.min(60, p.shotBucket + dt * 60);
 
     // posições: só envia quem mudou desde o último tick
